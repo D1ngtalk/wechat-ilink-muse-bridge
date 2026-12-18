@@ -458,17 +458,80 @@ class SecretsTest(unittest.TestCase):
         filekey = captured["url"].split("filekey=")[1].split("&")[0]
         self.assertRegex(filekey, r"^[0-9a-f]{32}$")
 
-    def test_upload_full_url_disallowed_raises(self):
+    def test_upload_full_url_non_allowlisted_host_passes(self):
+        # Issue #19: the server's upload host varies by deployment,
+        # so a non-allowlisted https host must still upload —
+        # structural validation only (see _validate_upload_url).
+        captured = {}
+
+        def fake_urlopen(req, timeout=None):
+            captured["url"] = req.full_url
+
+            class Resp:
+                headers = {"x-encrypted-param": "DLPARAM"}
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *a):
+                    return False
+
+            return Resp()
+
         def fake_api(*args, **kwargs):
             return {"upload_full_url": "https://cdn.example/full"}
 
+        orig_open = urllib.request.urlopen
         orig_api = ilink.api
+        urllib.request.urlopen = fake_urlopen
         ilink.api = fake_api
         try:
-            with self.assertRaises(RuntimeError):
-                ilink._upload_media("u1", b"hello", 4, "tok")
+            up = ilink._upload_media("u1", b"hello", 4, "tok")
         finally:
+            urllib.request.urlopen = orig_open
             ilink.api = orig_api
+        self.assertEqual(captured["url"], "https://cdn.example/full")
+        self.assertEqual(up["media"]["encrypt_query_param"], "DLPARAM")
+
+    def test_upload_full_url_structural_rejects(self):
+        # Issue #19: structural checks still apply to the upload URL,
+        # and a rejection records only the host — never the signed
+        # query string.
+        bad_urls = [
+            ("http://cdn.example/full?sig=SECRETQUERY", "cdn.example"),
+            ("https://127.0.0.1/full", "127.0.0.1"),
+            ("https://user@cdn.example/full", "cdn.example"),
+            ("https://cdn.example:8443/full", "cdn.example"),
+        ]
+        for bad, host in bad_urls:
+            def fake_api(*args, _bad=bad, **kwargs):
+                return {"upload_full_url": _bad}
+
+            orig_api = ilink.api
+            ilink.api = fake_api
+            try:
+                with self.assertRaises(RuntimeError) as cm:
+                    ilink._upload_media("u1", b"hello", 4, "tok")
+            finally:
+                ilink.api = orig_api
+            self.assertNotIn("SECRETQUERY", str(cm.exception))
+            self.assertIn(host, str(cm.exception))
+
+    def test_validate_upload_url(self):
+        self.assertTrue(ilink._validate_upload_url(
+            "https://novac2c.cdn.weixin.qq.com/c2c/upload?x=1"))
+        self.assertTrue(ilink._validate_upload_url(
+            "https://cdn.example/full"))
+        self.assertFalse(ilink._validate_upload_url(
+            "http://cdn.example/full"))
+        self.assertFalse(ilink._validate_upload_url(
+            "https://127.0.0.1/full"))
+        self.assertFalse(ilink._validate_upload_url(
+            "https://user@cdn.example/full"))
+        self.assertFalse(ilink._validate_upload_url(
+            "https://cdn.example:8443/full"))
+        self.assertFalse(ilink._validate_upload_url(
+            "file:///etc/passwd"))
 
     def test_upload_full_url_allowed_hosts_pass(self):
         captured = {}

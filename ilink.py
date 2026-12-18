@@ -235,7 +235,10 @@ def _validate_media_url(url, allowed_hosts=_MEDIA_URL_HOSTS):
     """True when <url> is an https URL on an allowed host. Rejects
     userinfo/@, IP literals, non-443 ports, and any other scheme
     (including file://). <allowed_hosts> are suffixes: both the bare
-    domain and any subdomain match."""
+    domain and any subdomain match. When <allowed_hosts> is None,
+    only the structural checks run (https, no userinfo, no IP
+    literal, no non-443 port) — used for the server-provided upload
+    URL via _validate_upload_url (issue #19)."""
     try:
         from urllib.parse import urlparse
         parsed = urlparse(url)
@@ -260,8 +263,27 @@ def _validate_media_url(url, allowed_hosts=_MEDIA_URL_HOSTS):
     if os.environ.get(_MEDIA_URL_ALLOW_LOOPBACK_ENV) == "1" and host in (
             "127.0.0.1", "::1", "localhost"):
         return True
+    if allowed_hosts is None:
+        return True
     return any(host == base or host.endswith("." + base)
                for base in allowed_hosts)
+
+
+def _validate_upload_url(url):
+    """Structural validation for the getuploadurl upload_full_url
+    (issue #19). The URL comes from the authenticated iLink server
+    over TLS, and its host varies by deployment (this deployment
+    gets novac2c.cdn.weixin.qq.com; the #19 reporter gets another
+    CDN host), so a host allowlist breaks legitimate uploads — and
+    the server no longer returns upload_param either, so there is no
+    constructed-URL fallback to fall back on. Only the structural
+    checks apply: https, no userinfo, no IP literal, no non-443
+    port. The POST body is ciphertext encrypted with a key that
+    never goes to the upload host, so a redirected upload cannot
+    leak plaintext. Download URLs from message content keep the
+    full host allowlist (_validate_media_url) — those are
+    attacker-controllable, this one is not."""
+    return _validate_media_url(url, allowed_hosts=None)
 
 
 def _http_get_range(url, start=0, timeout=60, limit=None, on_progress=None,
@@ -5714,12 +5736,17 @@ def _upload_media(to_user_id, data, media_type, token):
             full_url = r.get("upload_full_url")
             if not upload_param and not full_url:
                 raise RuntimeError(f"getuploadurl no upload_param: {str(r)[:200]}")
-            if full_url and not _validate_media_url(full_url):
-                # M-01: the server-provided upload URL is validated like a
-                # download URL — a crafted upload_full_url must not turn
-                # this POST (encrypted bytes, but still an outbound request
-                # with the file's ciphertext) into an SSRF.
-                raise RuntimeError("upload_full_url not allowed by URL allowlist")
+            if full_url and not _validate_upload_url(full_url):
+                # Issue #19: structural validation only (see
+                # _validate_upload_url) — the host allowlist used to
+                # live here and broke uploads on deployments whose
+                # server returns a different CDN host. The rejection
+                # records only the host, never the query: the URL
+                # carries a signed query string.
+                from urllib.parse import urlparse as _urlparse
+                _host = (_urlparse(full_url).hostname or "?")
+                raise RuntimeError(
+                    f"upload_full_url rejected: {_host}")
             # Prefer a server-provided full upload URL when present; fall back
             # to the constructed CDN URL otherwise.
             url = full_url or (

@@ -82,6 +82,16 @@ class UploadFullUrlTest(unittest.TestCase):
         ilink._upload_media("u1", b"hello", 4, "tok")
         self.assertEqual(CAPTURED["url"], "https://cdn.qpic.cn/only-full")
 
+    def test_full_url_non_allowlisted_host(self):
+        # Issue #19: the server's upload host varies by deployment,
+        # so a full URL on a host outside the download allowlist is
+        # still used verbatim (structural validation only).
+        CAPTURED["upload_response"] = {
+            "upload_full_url": "https://upload.example.test/full?x=1"}
+        ilink._upload_media("u1", b"hello", 4, "tok")
+        self.assertEqual(CAPTURED["url"],
+                         "https://upload.example.test/full?x=1")
+
     def test_neither_raises(self):
         CAPTURED["upload_response"] = {}
         with self.assertRaises(RuntimeError):
